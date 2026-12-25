@@ -27,7 +27,7 @@ jobs:
           android {
             namespace 'dz.camgame'
             compileSdk 35
-            defaultConfig { applicationId 'dz.camgame.family'; minSdk 26; targetSdk 34; versionCode 2; versionName '2.0' }
+            defaultConfig { applicationId 'dz.camgame.family'; minSdk 26; targetSdk 34; versionCode 4; versionName '4.0' }
           }
           XEOF
           cat > app/src/main/AndroidManifest.xml <<'XEOF'
@@ -84,7 +84,7 @@ jobs:
               lock = ((WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE)).createMulticastLock("game");
               lock.acquire();
               web = new WebView(this);
-              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setJavaScriptEnabled(true); web.getSettings().setDomStorageEnabled(true);
               web.getSettings().setMediaPlaybackRequiresUserGesture(false);
               web.addJavascriptInterface(this, "Android");
               web.setWebViewClient(new WebViewClient() {
@@ -320,9 +320,50 @@ jobs:
           #flash{background:red;opacity:0;pointer-events:none;transition:opacity .3s;z-index:2}
           #dead{background:#000d;text-align:center;z-index:2}
           #net{z-index:5}
+          .screen{background:radial-gradient(circle at 50% -10%,#3b2f7a,#141235 55%,#0a0a1f)}
+          h1{font-size:44px;text-align:center;text-shadow:0 4px 0 #a8461f}
+          .screen p{text-align:center;color:#c9c7ee;line-height:1.7}
+          input,button{border:1px solid #ffffff26;background:#ffffff12;border-radius:16px}
+          button:active{transform:scale(.96)}
+          .main{background:linear-gradient(#ffd34d,#ff9f2e);color:#23123f;border:0;box-shadow:0 5px 0 #a8461f}
+          #colors input{padding:0;background:var(--c);border:3px solid #0006}
+          .p{background:#0d0b26cc}
+          #cross{width:40px;height:40px;margin:-20px;border-width:2px}
+          #ctl{direction:ltr}
+          #fire{justify-self:start;width:104px;height:104px;background:radial-gradient(circle,#ff8a70,#d9263a);box-shadow:0 0 0 8px #0005}
+          #guns{direction:rtl}
+          #guns button{background:#0d0b26cc}
+          #guns button.on{background:#ffc531;color:#23123f}
+          #weapon{position:fixed;right:-24px;bottom:165px;width:72vw;max-width:340px;transform:rotate(35deg);pointer-events:none;transition:translate .25s}
+          #weapon svg{width:100%;overflow:visible;stroke:#0b0b18;stroke-width:2;stroke-linejoin:round}
+          #weapon .fl{opacity:0;fill:#ffe066;stroke:#ff7a1a}
+          #weapon.bang .fl{opacity:1}
+          #weapon.reload{translate:0 90px}
+          #scope{position:fixed;inset:0;pointer-events:none;display:none;background:linear-gradient(#000,#000) center/1px 76vw no-repeat,linear-gradient(#000,#000) center/76vw 1px no-repeat,radial-gradient(circle,transparent 38vw,#000 39vw)}
+          .scoped #scope{display:block}
+          .scoped #weapon{display:none}
+          #night{position:fixed;left:10px;top:42%;width:54px;height:54px;padding:0;background:#0d0b26cc}
+          .night #night{background:#7dff9b;color:#000}
+          #colors{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;justify-items:center}
+          #colors input{border:2px solid #fff8}
+          #colors input:checked{transform:scale(1.15);box-shadow:0 0 18px 4px var(--c)}
+          #name,#ip{text-align:center}
+          #cross.lock{box-shadow:0 0 22px 4px #ef4b3f}
+          #target{font-size:21px}
+          #set{position:fixed;left:0;right:0;bottom:0;max-height:75%;overflow:auto;z-index:8;display:grid;gap:12px;padding:20px;background:#100e2cf5;border-top:3px solid #ffc531;border-radius:24px 24px 0 0}
+          #set label{display:grid;gap:4px;font-weight:700}
+          #set input{padding:0;accent-color:#ffc531}
+          #gear{position:fixed;left:10px;top:calc(42% - 64px);width:54px;height:54px;padding:0;z-index:7}
+          .case,.spark{position:fixed;pointer-events:none;z-index:4;background:#ffd34d}
+          .case{right:28%;bottom:250px;width:13px;height:6px;border-radius:2px}
+          .spark{left:calc(50% - 4px);top:calc(50% - 4px);width:8px;height:8px;border-radius:50%}
+          .low::after{content:"";position:fixed;inset:0;pointer-events:none;box-shadow:inset 0 0 90px 30px #e00;animation:beat .7s infinite alternate}
+          @keyframes beat{to{opacity:.25}}
           </style>
           <video id="cam" playsinline muted></video>
           <div id="game" hidden>
+            <div id="scope"></div><div id="weapon"></div>
+            <button id="night" type="button" aria-label="الوضع الليلي">🌙</button>
             <div id="bars"></div><div id="cross"></div><div id="target" class="mid"></div>
             <div id="ctl"><button id="fire">أطلق</button><div id="guns"></div></div>
           </div>
@@ -343,13 +384,44 @@ jobs:
           import {PoseLandmarker,FilesetResolver} from './vision.js';
           const $=id=>document.getElementById(id),cam=$('cam');
           const AR={head:'الرأس',chest:'الصدر',belly:'البطن',arm:'الذراع',hand:'اليد',leg:'الرجل',foot:'القدم'};
-          const HUE={red:0,yellow:52,green:125,cyan:185,blue:225,pink:325};
-          const CSS={red:'#e53935',yellow:'#fdd835',green:'#43a047',cyan:'#00bcd4',blue:'#2962ff',pink:'#ec4899'};
+          const CSS={red:'#e53935',orange:'#fb8c00',yellow:'#fdd835',green:'#43a047',cyan:'#00bcd4',blue:'#2962ff',purple:'#8e24aa',pink:'#ec4899',brown:'#795548',white:'#fafafa',gray:'#8a8f98',black:'#111111'};
           // الاسم، الطلقات، الفاصل، التعمير، التقريب، حدة الصوت، مدة الصوت
           const GUNS={pistol:['مسدس',12,420,1500,1,2200,.2],rifle:['رشاش',30,170,2200,1,3200,.12],shotgun:['خرطوش',6,900,2500,1,900,.45],sniper:['قناص',4,1500,2800,2,1500,.7]};
           const cv=document.createElement('canvas'),cx=cv.getContext('2d',{willReadFrequently:true});
           let model,me,ac,players=[],target=null,gun='pistol',last=0,hold,hosting;
           const ammo={},busy={};
+          let track,night=false,shown;
+          const R=(x,y,w,h,f)=>`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="3" fill="${f}"/>`;
+          const P=(d,f)=>`<path d="${d}" fill="${f}"/>`;
+          const M='#56637a',D='#2b3244',L='#9aa8bf',W='#9a5b2e';
+          // الشكل، وموضع فوهة السلاح
+          const ART={
+            pistol:[P('M128 50H162L180 96L148 100Z',D)+R(62,30,104,22,M)+R(66,33,94,5,L)+R(108,52,24,10,D),62,41],
+            rifle:[P('M146 34L200 36V68L146 52Z',D)+P('M82 52H108L98 94L76 88Z',D)+P('M122 52H138L148 82L134 86Z',M)+R(10,37,52,8,L)+R(56,30,92,24,M)+R(100,18,26,12,D),10,41],
+            shotgun:[P('M150 32L202 46V78L150 58Z',W)+R(6,32,132,10,L)+R(6,43,132,10,M)+R(44,42,48,17,W)+R(118,30,38,30,D),6,42],
+            sniper:[P('M148 42L202 38V72L168 72L150 58Z',W)+R(0,44,92,7,L)+R(80,39,76,18,M)+R(94,28,6,12,D)+R(134,28,6,12,D)+R(78,16,86,13,D)+P('M118 57H134L130 76H118Z',D),0,47]
+          };
+          function look(){
+            const z=GUNS[gun][4],c=track?.getCapabilities?.()??{},o={};
+            const css=v=>cam.style.transform=`scale(${v})`;
+            if(c.zoom)o.zoom=Math.min(c.zoom.max,Math.max(c.zoom.min,1)*z);
+            if(c.focusMode?.includes('continuous'))o.focusMode='continuous';
+            if(c.torch)o.torch=night;
+            if(c.exposureCompensation)o.exposureCompensation=night?c.exposureCompensation.max*.6:0;
+            css(c.zoom?1:z);
+            if(Object.keys(o).length)track.applyConstraints({advanced:[o]}).catch(()=>css(z));
+            if(shown!==gun){
+              shown=gun;const [art,x,y]=ART[gun];
+              $('weapon').innerHTML=`<svg viewBox="0 0 205 105">${art}<path class="fl" transform="translate(${x} ${y})" d="M0 0L-18-22L-14-6L-42 0L-14 6L-18 22Z"/></svg>`;
+            }
+            $('game').classList.toggle('scoped',gun==='sniper');
+            $('weapon').classList.toggle('reload',!!busy[gun]);
+          }
+          function kick(){fxShot();
+            const w=$('weapon');w.classList.add('bang');setTimeout(()=>w.classList.remove('bang'),70);
+            w.animate([{transform:'rotate(35deg)'},{transform:'translate(16px,16px) rotate(45deg)'},{transform:'rotate(35deg)'}],160);
+          }
+          $('night').onclick=()=>{night=!night;cam.style.filter=night?'brightness(1.7) contrast(1.15)':'';$('game').classList.toggle('night',night);look()};
 
           for(const c in CSS)$('colors').insertAdjacentHTML('beforeend',`<input type="radio" name="color" value="${c}" style="--c:${CSS[c]}" aria-label="${c}">`);
           $('colors').firstElementChild.checked=true;
@@ -359,7 +431,7 @@ jobs:
           }
           function draw(){
             for(const g in GUNS){$(g).textContent=`${GUNS[g][0]} ${busy[g]?'…':ammo[g]}`;$(g).className=g===gun?'on':''}
-            cam.style.transform=`scale(${GUNS[gun][4]})`;
+            look();
           }
           draw();
 
@@ -367,13 +439,13 @@ jobs:
             const o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime;
             o.type=type;o.frequency.setValueAtTime(from,t);o.frequency.exponentialRampToValueAtTime(to,t+dur);
             g.gain.setValueAtTime(vol,t);g.gain.exponentialRampToValueAtTime(.001,t+dur);
-            o.connect(g).connect(ac.destination);o.start(t);o.stop(t+dur);
+            o.connect(g).connect(out());o.start(t);o.stop(t+dur);
           }
           function noise(freq,dur){
             const n=ac.sampleRate*dur|0,buf=ac.createBuffer(1,n,ac.sampleRate),d=buf.getChannelData(0);
             for(let i=0;i<n;i++)d[i]=(Math.random()*2-1)*(1-i/n)**3;
             const s=ac.createBufferSource(),f=ac.createBiquadFilter();
-            s.buffer=buf;f.frequency.value=freq;s.connect(f).connect(ac.destination);s.start();
+            s.buffer=buf;f.frequency.value=freq;s.connect(f).connect(out());s.start();
           }
           const say=t=>$('msg').textContent=t;
           function feed(text){const p=document.createElement('p');p.textContent=text;$('feed').prepend(p);setTimeout(()=>p.remove(),3500)}
@@ -387,8 +459,9 @@ jobs:
             e.preventDefault();hosting=e.submitter.id==='host';say('جاري التحميل…');ac??=new AudioContext();ac.resume();
             try{
               if(!model){
-                cam.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30}}});
+                cam.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30}}});
                 await cam.play();
+                track=cam.srcObject.getVideoTracks()[0];look();
                 const files=await FilesetResolver.forVisionTasks('./wasm');
                 model=await PoseLandmarker.createFromOptions(files,{runningMode:'VIDEO',numPoses:3,baseOptions:{modelAssetPath:'./pose.task'}});
                 scan();
@@ -426,56 +499,113 @@ jobs:
             return Math.hypot(p.x-a.x-t*dx,p.y-a.y-t*dy);
           }
           const mix=(a,b,t=.5)=>({x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t});
+          let learned={},lastShirt,roi=1,streak=0;
+          const cfg={res:640,need:.3,vol:1,vib:1,fx:1},hist=[];
+          try{const o=JSON.parse(localStorage.getItem('g'));Object.assign(cfg,o.cfg);learned=o.learned}catch{}
+          const save=()=>{try{localStorage.setItem('g',JSON.stringify({cfg,learned}))}catch{}};
+          function out(){if(!out.g){out.g=ac.createGain();out.g.connect(ac.destination)}out.g.gain.value=cfg.vol;return out.g}
           function partAt(c,k,sh,hip){
             const s=Math.max(dist(k[11],k[12],k[12]),dist(sh,hip,hip)*.6);
             const near=(a,b,r)=>(k[a].visibility??1)>.3&&(k[b].visibility??1)>.3&&dist(c,k[a],k[b])<s*r;
-            if(near(0,0,.45))return'head';
-            if(near(15,19,.25)||near(16,20,.25))return'hand';
-            if(near(11,13,.2)||near(13,15,.18)||near(12,14,.2)||near(14,16,.18))return'arm';
-            const dx=hip.x-sh.x,dy=hip.y-sh.y,L=dx*dx+dy*dy||1;
-            const t=((c.x-sh.x)*dx+(c.y-sh.y)*dy)/L,side=Math.abs((c.x-sh.x)*dy-(c.y-sh.y)*dx)/Math.sqrt(L);
-            if(t>-.15&&t<1.1&&side<s*.6)return t<.55?'chest':'belly';
-            if(near(27,31,.25)||near(28,32,.25))return'foot';
-            if(near(23,25,.28)||near(25,27,.24)||near(24,26,.28)||near(26,28,.24))return'leg';
+            if(near(0,0,.55)||near(7,8,.45))return'head';
+            if(near(15,19,.32)||near(16,20,.32))return'hand';
+            if(near(11,13,.26)||near(13,15,.24)||near(12,14,.26)||near(14,16,.24))return'arm';
+            const dx=hip.x-sh.x,dy=hip.y-sh.y,len=dx*dx+dy*dy||1;
+            const t=((c.x-sh.x)*dx+(c.y-sh.y)*dy)/len,side=Math.abs((c.x-sh.x)*dy-(c.y-sh.y)*dx)/Math.sqrt(len);
+            if(t>-.15&&t<1.1&&side<s*.62)return t<.55?'chest':'belly';
+            if(near(27,31,.3)||near(28,32,.3))return'foot';
+            if(near(23,25,.32)||near(25,27,.28)||near(24,26,.32)||near(26,28,.28))return'leg';
           }
-          // نقارن لون الصدر بألوان الخصوم الموجودين فقط، ونختار الأقرب
-          function foeAt(p,width){
-            const r=Math.max(6,width*.18|0),d=cx.getImageData(p.x-r,p.y-r,r*2,r*2).data;
-            const foes=players.filter(f=>f.color!==me&&f.hp>0),votes=foes.map(()=>0);
-            for(let i=0;i<d.length;i+=4){
-              const R=d[i],G=d[i+1],B=d[i+2],max=Math.max(R,G,B),df=max-Math.min(R,G,B);
-              if(max<45||df<max*.25)continue;
-              const h=60*(max===R?((G-B)/df+6)%6:max===G?(B-R)/df+2:(R-G)/df+4);
-              let best=-1,gap=32;
-              foes.forEach((f,j)=>{let x=Math.abs(h-HUE[f.color]);x=Math.min(x,360-x);if(x<gap){gap=x;best=j}});
-              if(best>=0)votes[best]++;
-            }
-            const top=Math.max(0,...votes);
-            return top>d.length/4*.2?foes[votes.indexOf(top)]:null;
+          // خوارزمية القميص: توازن أبيض، حذف الجلد، عينات من الصدر فقط (بلا سروال)
+          function cls(r,g,b){
+            const mx=Math.max(r,g,b),d=mx-Math.min(r,g,b),v=mx/255,s=mx?d/mx:0;
+            const h=!d?0:60*(mx===r?((g-b)/d+6)%6:mx===g?(b-r)/d+2:(r-g)/d+4);
+            const c=v<.2?'black':s<.2?(v>.6?'white':v<.33?'black':'gray'):h<12||h>=345?(s<.55&&v>.7?'pink':'red'):h<45?(v<.6?'brown':'orange'):h<70?'yellow':h<165?'green':h<200?'cyan':h<255?'blue':h<295?'purple':'pink';
+            return{c,f:[s*Math.cos(h*Math.PI/180),s*Math.sin(h*Math.PI/180),v]};
+          }
+          const gap=(a,b)=>Math.hypot(a[0]-b[0],a[1]-b[1],(a[2]-b[2])*.6);
+          function shirt(k){
+            const w=cv.width,h=cv.height,img=cx.getImageData(0,0,w,h).data,av=[0,0,0];
+            for(let i=0;i<img.length;i+=1604)for(let j=0;j<3;j++)av[j]+=img[i+j];
+            const m=(av[0]+av[1]+av[2])/3,wb=av.map(a=>Math.max(.85,Math.min(1.18,m/(a||1))));
+            const read=p=>{if(p.x<0||p.y<0||p.x>=w||p.y>=h)return;const i=((p.y|0)*w+(p.x|0))*4;return cls(img[i]*wb[0],img[i+1]*wb[1],img[i+2]*wb[2])};
+            const mean=a=>[0,1,2].map(j=>a.reduce((t,x)=>t+x.f[j],0)/a.length);
+            const face=[7,8,9,10].map(j=>read(mix(k[0],k[j]))).filter(Boolean),skin=face.length&&mean(face);
+            let a=[];
+            for(let t=.15;t<.66;t+=.07)for(let u=.2;u<.81;u+=.1){const x=read(mix(mix(k[11],k[12],u),mix(k[23],k[24],u),t));if(x)a.push(x)}
+            const bare=skin?a.filter(x=>gap(x.f,skin)>.12):a;
+            if(bare.length>a.length*.25)a=bare;
+            if(a.length<10)return;
+            lastShirt=mean(a);
+            const foes=players.filter(p=>p.color!==me&&p.hp>0),votes={};
+            for(const x of a){const c=foes.find(p=>learned[p.color]&&gap(x.f,learned[p.color])<.2)?.color??x.c;votes[c]=(votes[c]||0)+1}
+            return foes.find(p=>votes[p.color]>=a.length*cfg.need&&foes.every(q=>(votes[q.color]||0)<=votes[p.color]));
           }
           function scan(){
-            if(cam.videoWidth&&!$('game').hidden){
-              cv.width=480;cv.height=Math.round(480*cam.videoHeight/cam.videoWidth);
-              cx.drawImage(cam,0,0,cv.width,cv.height);
-              target=null;let hint='';
+            try{if(cam.videoWidth&&!$('game').hidden){
+              const vw=cam.videoWidth,vh=cam.videoHeight;
+              cv.width=cfg.res;cv.height=Math.round(cfg.res*vh/vw);
+              cx.filter=night?'brightness(1.8) contrast(1.15)':'none';
+              cx.drawImage(cam,vw*(1-roi)/2,vh*(1-roi)/2,vw*roi,vh*roi,0,0,cv.width,cv.height);
+              let part,k;
               for(const pose of model.detectForVideo(cv,performance.now()).landmarks){
-                const k=pose.map(p=>({x:p.x*cv.width,y:p.y*cv.height,visibility:p.visibility}));
-                const sh=mix(k[11],k[12]),hip=mix(k[23],k[24]);
-                const part=partAt({x:cv.width/2,y:cv.height/2},k,sh,hip);
-                if(!part)continue;
-                const f=foeAt(mix(sh,hip,.35),dist(k[11],k[12],k[12]));
-                if(f){target={color:f.color,part,name:f.name};break}
-                hint='لون القميص ما تعرفتش عليه، قرّب أو حسّن الإضاءة';
+                k=pose.map(p=>({x:p.x*cv.width,y:p.y*cv.height,visibility:p.visibility}));
+                part=partAt({x:cv.width/2,y:cv.height/2},k,mix(k[11],k[12]),mix(k[23],k[24]));
+                if(part)break;
               }
+              const seen=part?shirt(k):undefined;
+              if(!part)roi=roi===1?.5:1; // تقريب تلقائي للاعبين البعاد
+              hist.push(seen?.color);if(hist.length>5)hist.shift();
+              const n=c=>hist.filter(x=>x===c).length;
+              const foe=players.filter(p=>p.color!==me&&p.hp>0).sort((a,b)=>n(b.color)-n(a.color))[0];
+              target=part&&foe&&n(foe.color)>1&&(!seen||seen.color===foe.color)?{color:foe.color,part,name:foe.name}:null;
               $('cross').classList.toggle('lock',!!target);
-              $('target').textContent=target?`${target.name}: ${AR[target.part]}`:hint;
-            }
-            setTimeout(scan,80);
+              $('target').textContent=target?`${target.name}: ${AR[part]}`:part?'قميص غير معروف':'';
+              const hp=players.find(p=>p.color===me)?.hp;
+              document.body.classList.toggle('low',hp>0&&hp<35);
+            }}catch(e){say(e.message)}
+            setTimeout(scan,60);
           }
+          function fly(cls_,frames,ms,text,css){
+            const d=document.createElement('i');d.className=cls_;d.textContent=text||'';if(css)d.style.cssText=css;
+            document.body.append(d);d.animate(frames,ms).onfinish=()=>d.remove();
+          }
+          const pop=(text,color,top=40)=>fly('mid',[{transform:'scale(.5)',opacity:1},{transform:'scale(1.3)',opacity:1,offset:.4},{transform:'translateY(-60px)',opacity:0}],1100,text,`top:${top}%;font-size:34px;font-style:normal;color:${color}`);
+          function fxShot(){
+            if(!cfg.fx)return;
+            cam.animate([{translate:'0 0'},{translate:'0 10px'},{translate:'0 0'}],120);
+            fly('case',[{transform:'none'},{transform:'translate(70px,-80px) rotate(300deg)',offset:.4},{transform:'translate(120px,240px) rotate(800deg)'}],600);
+          }
+          function fxHit(m){
+            if(!cfg.fx)return;
+            if(m.color===me){if(m.dead)streak=0;$('game').animate([{translate:'-12px 0'},{translate:'12px 0'},{translate:'0 0'}],180)}
+            if(m.from!==me)return;
+            pop('−'+m.dmg,m.part==='head'?'#ffd34d':'#fff');
+            for(let i=0;i<14;i++){const a=i*.45;fly('spark',[{opacity:1},{transform:`translate(${Math.cos(a)*100}px,${Math.sin(a)*100}px) scale(.2)`,opacity:0}],450)}
+            if(m.part==='head')pop('في الراس!','#ffd34d',30);
+            if(m.dead){streak++;pop(streak>1?`سلسلة ×${streak} 🔥`:`طيّحت ${m.to}!`,'#ff5a4d',22);tone(400,1200,.5)}
+          }
+          const box=document.createElement('div'),gear=document.createElement('button');
+          box.id='set';box.hidden=true;gear.id='gear';gear.type='button';gear.textContent='⚙️';$('game').append(gear,box);
+          gear.onclick=()=>{
+            box.hidden=!box.hidden;
+            box.innerHTML=[['res','دقة الالتقاط',320,960,160],['need','صرامة اللون',.15,.6,.05],['vol','الصوت',0,1,.1],['vib','الاهتزاز',0,1,1],['fx','المؤثرات',0,1,1]].map(([key,name,a,b,step])=>`<label>${name}<input type="range" data-k="${key}" min="${a}" max="${b}" step="${step}" value="${cfg[key]}"></label>`).join('')+'<p>معايرة: صوّب على قميص خصم ثم اضغط اسمه</p>';
+            const add=(text,c)=>{const b=document.createElement('button');b.type='button';b.textContent=text;b.dataset.c=c;box.append(b)};
+            for(const p of players)if(p.color!==me)add('تعلّم لون '+p.name,p.color);
+            add('امسح المعايرة','');add('إغلاق','x');
+          };
+          box.oninput=e=>{cfg[e.target.dataset.k]=+e.target.value;save()};
+          box.onclick=e=>{
+            const c=e.target.dataset.c;
+            if(c===undefined)return;
+            if(c==='x'){box.hidden=true;return}
+            if(!c)learned={};else if(lastShirt)learned[c]=lastShirt;else return pop('صوّب على لاعب أولا','#fff');
+            save();pop('تم ✓','#7dff9b');
+          };
           function shoot(){
             const g=gun,[,mag,delay,reload,,freq,dur]=GUNS[g];
             if(!players.find(p=>p.color===me)?.hp||busy[g]||Date.now()-last<delay)return;
-            last=Date.now();ammo[g]--;noise(freq,dur);tone(170,40,dur,.8);
+            last=Date.now();ammo[g]--;kick();noise(freq,dur);tone(170,40,dur,.8);
             if(target)Android.shot(target.color,target.part,g);
             if(!ammo[g]){busy[g]=true;setTimeout(()=>{ammo[g]=mag;busy[g]=false;noise(5000,.08);draw()},reload)}
             draw();
@@ -485,10 +615,10 @@ jobs:
             if(gun==='rifle')hold=setInterval(shoot,180);
           };
           $('fire').onpointerup=$('fire').onpointercancel=()=>clearInterval(hold);
-          function onHit(m){
+          function onHit(m){fxHit(m);
             feed(`${m.by} ضرب ${m.to} في ${AR[m.part]} −${m.dmg}${m.dead?' (طاح!)':''}`);
             if(m.color===me){
-              navigator.vibrate?.(m.dead?500:150);tone(220,50,.35,.9,'sawtooth');
+              cfg.vib&&navigator.vibrate?.(m.dead?500:150);tone(220,50,.35,.9,'sawtooth');
               $('flash').style.opacity=.6;setTimeout(()=>$('flash').style.opacity=0,200);
             }else if(m.from===me){
               tone(1600,1500,.09,.5,'square');
@@ -503,7 +633,7 @@ jobs:
           cp package/vision_bundle.mjs vision.js
           cp -r package/wasm wasm
           rm -rf package *.tgz
-          curl -fsSLo pose.task https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task
+          curl -fsSLo pose.task https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task
       - run: gradle assembleDebug
       - name: Publish to Releases
         env:
