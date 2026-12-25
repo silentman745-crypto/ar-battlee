@@ -27,7 +27,7 @@ jobs:
           android {
             namespace 'dz.camgame'
             compileSdk 35
-            defaultConfig { applicationId 'dz.camgame.family'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+            defaultConfig { applicationId 'dz.camgame.family'; minSdk 26; targetSdk 34; versionCode 2; versionName '2.0' }
           }
           XEOF
           cat > app/src/main/AndroidManifest.xml <<'XEOF'
@@ -35,6 +35,7 @@ jobs:
             <uses-permission android:name="android.permission.INTERNET"/>
             <uses-permission android:name="android.permission.CAMERA"/>
             <uses-permission android:name="android.permission.VIBRATE"/>
+            <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
             <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
             <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
             <application android:label="ميدان العائلة" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
@@ -51,8 +52,11 @@ jobs:
           package dz.camgame;
           import android.app.Activity;
           import android.content.Context;
+          import android.content.Intent;
+          import android.net.*;
           import android.net.wifi.WifiManager;
           import android.os.Bundle;
+          import android.provider.Settings;
           import android.view.WindowManager;
           import android.webkit.*;
           import java.io.*;
@@ -60,7 +64,7 @@ jobs:
           import java.util.*;
           import java.util.concurrent.*;
           import org.json.*;
-          
+
           public class Main extends Activity {
             static final int UDP = 47777, TCP = 47778;
             static final String DMG = "{head:70,chest:35,belly:25,leg:20,arm:15,hand:10,foot:8}";
@@ -69,11 +73,11 @@ jobs:
             ServerSocket server;
             WifiManager.MulticastLock lock;
             volatile Socket link;
-            volatile boolean alive = true;
+            volatile boolean alive = true, started = false;
             final Map<Socket, Player> players = new LinkedHashMap<>();
             final ExecutorService io = Executors.newSingleThreadExecutor();
             final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
-          
+
             @Override protected void onCreate(Bundle b) {
               super.onCreate(b);
               getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -99,10 +103,13 @@ jobs:
               setContentView(web);
               web.loadUrl("https://app.local/index.html");
             }
-          
+
             void emit(String json) { runOnUiThread(() -> web.evaluateJavascript("onNet(" + json + ")", null)); }
             void error(String msg) { emit("{\"t\":\"error\",\"msg\":\"" + msg + "\"}"); }
-          
+
+            @JavascriptInterface public boolean online() { return !ip().isEmpty(); }
+            @JavascriptInterface public void wifi() { startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)); }
+
             @JavascriptInterface public void host(String name, String color) {
               new Thread(() -> {
                 try {
@@ -115,7 +122,7 @@ jobs:
                 } catch (Exception e) { error("تعذر إنشاء الغرفة"); }
               }).start();
             }
-          
+
             @JavascriptInterface public void join(String ip, String name, String color) {
               new Thread(() -> {
                 try {
@@ -135,16 +142,30 @@ jobs:
                 } catch (Exception e) { error("ما لقيتش الغرفة، اكتب IP المضيف"); }
               }).start();
             }
-          
-            @JavascriptInterface public void shot(String color, String part) {
-              try { send(new JSONObject().put("t", "shot").put("color", color).put("part", part)); }
+
+            @JavascriptInterface public void begin() {
+              synchronized (players) { started = true; try { state(); } catch (JSONException e) {} }
+            }
+
+            @JavascriptInterface public void shot(String color, String part, String gun) {
+              try { send(new JSONObject().put("t", "shot").put("color", color).put("part", part).put("gun", gun)); }
               catch (JSONException e) {}
             }
-          
+
             void connect(String address, String name, String color) throws Exception {
-              if (link != null) link.close();
+              Socket old = link;
+              link = null;
+              if (old != null) old.close();
               Socket s = new Socket();
-              s.connect(new InetSocketAddress(address, TCP), 3000);
+              // مهم: نجبر الاتصال يمر عبر الواي فاي حتى لو بيانات الهاتف مفتوحة
+              if (!address.startsWith("127.")) {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+                for (Network n : cm.getAllNetworks()) {
+                  NetworkCapabilities c = cm.getNetworkCapabilities(n);
+                  if (c != null && c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) { n.bindSocket(s); break; }
+                }
+              }
+              s.connect(new InetSocketAddress(address, TCP), 5000);
               link = s;
               send(new JSONObject().put("t", "join").put("name", name).put("color", color));
               try {
@@ -154,19 +175,19 @@ jobs:
               } catch (Exception e) {}
               if (link == s && alive) error("انقطع الاتصال، ادخل من جديد");
             }
-          
+
             void send(JSONObject m) {
               Socket s = link;
               io.execute(() -> {
                 try { s.getOutputStream().write((m + "\n").getBytes("UTF-8")); } catch (Exception e) {}
               });
             }
-          
+
             void accept() {
               while (alive) try { Socket s = server.accept(); new Thread(() -> serve(s)).start(); }
               catch (Exception e) {}
             }
-          
+
             void beacon() {
               try (DatagramSocket d = new DatagramSocket()) {
                 d.setBroadcast(true);
@@ -180,17 +201,18 @@ jobs:
                 }
               } catch (Exception e) {}
             }
-          
+
             String ip() {
               StringBuilder out = new StringBuilder();
               try {
                 for (NetworkInterface n : Collections.list(NetworkInterface.getNetworkInterfaces()))
-                  for (InetAddress a : Collections.list(n.getInetAddresses()))
-                    if (a instanceof Inet4Address && a.isSiteLocalAddress()) out.append(a.getHostAddress()).append(' ');
+                  if (n.getName().matches("(wlan|swlan|ap|softap).*"))
+                    for (InetAddress a : Collections.list(n.getInetAddresses()))
+                      if (a instanceof Inet4Address && a.isSiteLocalAddress()) out.append(a.getHostAddress()).append(' ');
               } catch (Exception e) {}
               return out.toString().trim();
             }
-          
+
             void serve(Socket s) {
               Player me = null;
               try {
@@ -211,21 +233,23 @@ jobs:
                       players.put(s, me);
                       state();
                     } else if (m.getString("t").equals("shot") && me != null) {
-                      hit(me, m.getString("color"), m.getString("part"));
+                      hit(me, m.getString("color"), m.getString("part"), m.getString("gun"));
                     }
                   }
                 }
               } catch (Exception e) {}
               synchronized (players) { players.remove(s); try { state(); } catch (Exception e) {} }
             }
-          
-            void hit(Player me, String color, String part) throws JSONException {
+
+            void hit(Player me, String color, String part, String gun) throws JSONException {
               long now = System.currentTimeMillis();
-              if (me.hp <= 0 || now - me.last < 400) return;
+              double mult = gun.equals("sniper") ? 2 : gun.equals("shotgun") ? 1.6 : gun.equals("rifle") ? .6 : 1;
+              int wait = gun.equals("sniper") ? 900 : gun.equals("shotgun") ? 550 : gun.equals("rifle") ? 90 : 250;
+              if (!started || me.hp <= 0 || now - me.last < wait) return;
               me.last = now;
               for (Player v : players.values()) {
                 if (v == me || v.hp <= 0 || !v.color.equals(color)) continue;
-                int dmg = Math.min(new JSONObject(DMG).optInt(part), v.hp);
+                int dmg = Math.min((int) Math.round(new JSONObject(DMG).optInt(part) * mult), v.hp);
                 v.hp -= dmg;
                 if (v.hp == 0) {
                   me.kills++;
@@ -233,24 +257,25 @@ jobs:
                     synchronized (players) { v.hp = 100; try { state(); } catch (JSONException e) {} }
                   }, 5, TimeUnit.SECONDS);
                 }
-                all(new JSONObject().put("t", "hit").put("by", me.name).put("to", v.name).put("color", v.color)
-                    .put("part", part).put("dmg", dmg).put("dead", v.hp == 0));
+                all(new JSONObject().put("t", "hit").put("by", me.name).put("from", me.color).put("to", v.name)
+                    .put("color", v.color).put("part", part).put("dmg", dmg).put("dead", v.hp == 0));
                 state();
+                break;
               }
             }
-          
+
             void state() throws JSONException {
               JSONArray list = new JSONArray();
               for (Player p : players.values())
                 list.put(new JSONObject().put("name", p.name).put("color", p.color).put("hp", p.hp).put("kills", p.kills));
-              all(new JSONObject().put("t", "state").put("players", list).put("ip", ip()));
+              all(new JSONObject().put("t", "state").put("players", list).put("ip", ip()).put("on", started));
             }
-          
+
             void all(JSONObject m) {
               String line = m.toString();
               for (Player p : players.values()) { PrintWriter out = p.out; io.execute(() -> out.println(line)); }
             }
-          
+
             @Override protected void onDestroy() {
               alive = false;
               try { if (server != null) server.close(); if (link != null) link.close(); } catch (IOException e) {}
@@ -262,68 +287,140 @@ jobs:
           cat > app/src/main/assets/index.html <<'XEOF'
           <!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
           <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-          <title>ميدان الكاميرا</title>
           <style>
-          *{box-sizing:border-box;margin:0}[hidden]{display:none!important}
-          body{font-family:system-ui,sans-serif;background:#14231f;color:#f2f5ee;overflow:hidden;user-select:none;-webkit-user-select:none;touch-action:manipulation;text-shadow:0 1px 3px #000}
-          video,#lobby,#flash{position:fixed;inset:0;width:100%;height:100%}
+          :root{--bg:#123047;--card:#1d4663;--gold:#ffc531;--red:#ef4b3f}
+          *{box-sizing:border-box;margin:0;font-family:system-ui,sans-serif}
+          [hidden]{display:none!important}
+          body{background:var(--bg);color:#fff;overflow:hidden;user-select:none;-webkit-user-select:none}
+          video,.screen,#flash{position:fixed;inset:0;width:100%;height:100%}
           video{object-fit:cover}
-          #lobby{z-index:2;background:#14231f;display:flex;flex-direction:column;justify-content:center;gap:14px;padding:24px}
-          input,select,button{font:inherit;font-size:18px;padding:14px;border-radius:10px;border:2px solid #4b6b5f;background:#1e332d;color:inherit}
-          button{background:#ffb000;color:#14231f;font-weight:800;border:0;text-shadow:none}
-          #cross{position:fixed;top:50%;left:50%;width:44px;height:44px;margin:-22px;border:2px solid;border-radius:50%}
-          #cross::after{content:"";position:absolute;inset:18px;background:currentColor;border-radius:50%}
-          #cross.lock{color:#ffb000;transform:scale(1.3)}
-          #target,#feed,#hud{position:fixed;left:0;right:0;text-align:center;font-weight:700}
-          #target{top:calc(50% + 36px)}#feed{top:22%}
-          #hud{top:env(safe-area-inset-top);padding:10px}
-          #fire{position:fixed;bottom:calc(24px + env(safe-area-inset-bottom));left:calc(50% - 55px);width:110px;height:110px;border-radius:50%;background:#e5412d;color:#fff}
-          #flash{background:red;opacity:0;pointer-events:none;transition:opacity .3s}
+          .screen{z-index:3;background:var(--bg);display:flex;flex-direction:column;justify-content:safe center;gap:14px;padding:24px;overflow:auto}
+          h1{font-size:38px;color:var(--gold)}
+          input,button{font-size:18px;padding:14px;border-radius:12px;border:0;background:var(--card);color:#fff}
+          button:disabled{opacity:.5}
+          .main{background:var(--gold);color:#123047;font-weight:800}
+          #colors{display:flex;justify-content:space-between}
+          #colors input{appearance:none;width:44px;height:44px;border-radius:50%;background:var(--c)}
+          #colors input:checked{outline:4px solid #fff;outline-offset:2px}
+          .p{background:#0009;border-radius:10px;padding:8px 10px;font-weight:700;border-inline-start:8px solid var(--c)}
+          .p i{display:block;height:8px;border-radius:4px;background:var(--c);margin-top:5px}
+          #list{display:grid;gap:8px}
+          #bars{position:fixed;top:calc(8px + env(safe-area-inset-top));left:8px;right:8px;display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:13px}
+          #cross{position:fixed;top:50%;left:50%;width:48px;height:48px;margin:-24px;border:3px solid #fff;border-radius:50%;box-shadow:0 0 6px #000;display:grid;place-items:center;font-size:40px;font-weight:900;color:var(--gold)}
+          #cross::before{content:"•"}
+          #cross.lock{border-color:var(--red);transform:scale(1.3)}
+          #cross.hit::before{content:"✕"}
+          .mid{position:fixed;left:0;right:0;text-align:center;font-weight:800;text-shadow:0 1px 4px #000;pointer-events:none;z-index:4}
+          #target{top:calc(50% + 44px)}#feed{top:22%}#msg{bottom:8px}
+          #ctl{position:fixed;left:8px;right:8px;bottom:calc(12px + env(safe-area-inset-bottom));display:grid;gap:12px;justify-items:center}
+          #fire{width:112px;height:112px;border-radius:50%;background:var(--red);border:5px solid #fff9;font-weight:800;touch-action:none}
+          #guns{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;width:100%}
+          #guns button{font-size:14px;padding:11px 2px;background:#000a}
+          #guns button.on{background:var(--gold);color:#123047;font-weight:800}
+          #flash{background:red;opacity:0;pointer-events:none;transition:opacity .3s;z-index:2}
+          #dead{background:#000d;text-align:center;z-index:2}
+          #net{z-index:5}
           </style>
           <video id="cam" playsinline muted></video>
-          <div id="cross"></div><div id="target"></div><div id="hud"></div><div id="feed"></div>
-          <button id="fire">أطلق</button><div id="flash"></div>
-          <form id="lobby">
-          <h1>ميدان الكاميرا</h1>
-          <p>البس تيشيرت بلون واحد واضح واختر نفس اللون.</p>
-          <input id="name" placeholder="اسمك" required maxlength="16">
-          <input id="ip" placeholder="IP المضيف (خليه فارغ)">
-          <select id="color"><option value="red">أحمر</option><option value="yellow">أصفر</option><option value="green">أخضر</option><option value="blue">أزرق</option><option value="cyan">سماوي</option><option value="pink">وردي</option></select>
-          <button id="host">أنشئ الغرفة</button><button id="join">ادخل غرفة</button><p id="msg"></p>
+          <div id="game" hidden>
+            <div id="bars"></div><div id="cross"></div><div id="target" class="mid"></div>
+            <div id="ctl"><button id="fire">أطلق</button><div id="guns"></div></div>
+          </div>
+          <div id="dead" class="screen" hidden><h1>طحت!</h1><p>ترجع بعد 5 ثواني</p></div>
+          <div id="flash"></div><div id="feed" class="mid"></div>
+          <form id="lobby" class="screen">
+            <h1>ميدان العائلة</h1>
+            <p>البس تيشيرت بلون واحد واضح واختر نفس اللون.</p>
+            <input id="name" placeholder="اسمك" required maxlength="16">
+            <div id="colors"></div>
+            <button class="main" id="host">أنشئ الغرفة</button><button id="join">ادخل غرفة</button>
+            <input id="ip" placeholder="IP المضيف (خليه فارغ)">
           </form>
+          <div id="wait" class="screen" hidden><h1>غرفة الانتظار</h1><p id="info"></p><div id="list"></div><button class="main" id="start"></button></div>
+          <div id="net" class="screen" hidden><h1>شغّل الواي فاي</h1><p>لازم كل اللاعبين على نفس الشبكة. المضيف يقدر يفتح نقطة الاتصال والباقي يتصلوا بها.</p><button class="main" id="wset">افتح إعدادات الواي فاي</button></div>
+          <div id="msg" class="mid"></div>
           <script type="module">
           import {PoseLandmarker,FilesetResolver} from './vision.js';
           const $=id=>document.getElementById(id),cam=$('cam');
           const AR={head:'الرأس',chest:'الصدر',belly:'البطن',arm:'الذراع',hand:'اليد',leg:'الرجل',foot:'القدم'};
-          const HUES={red:0,yellow:52,green:125,cyan:185,blue:230,pink:320};
+          const HUE={red:0,yellow:52,green:125,cyan:185,blue:225,pink:325};
+          const CSS={red:'#e53935',yellow:'#fdd835',green:'#43a047',cyan:'#00bcd4',blue:'#2962ff',pink:'#ec4899'};
+          // الاسم، الطلقات، الفاصل، التعمير، التقريب، حدة الصوت، مدة الصوت
+          const GUNS={pistol:['مسدس',12,420,1500,1,2200,.2],rifle:['رشاش',30,170,2200,1,3200,.12],shotgun:['خرطوش',6,900,2500,1,900,.45],sniper:['قناص',4,1500,2800,2,1500,.7]};
           const cv=document.createElement('canvas'),cx=cv.getContext('2d',{willReadFrequently:true});
-          let hosting,ip="",model,me,ac,players=[],target=null,ammo=10,last=0;
-          
+          let model,me,ac,players=[],target=null,gun='pistol',last=0,hold,hosting;
+          const ammo={},busy={};
+
+          for(const c in CSS)$('colors').insertAdjacentHTML('beforeend',`<input type="radio" name="color" value="${c}" style="--c:${CSS[c]}" aria-label="${c}">`);
+          $('colors').firstElementChild.checked=true;
+          for(const g in GUNS){
+            ammo[g]=GUNS[g][1];
+            const b=document.createElement('button');b.id=g;b.onclick=()=>{clearInterval(hold);gun=g;draw()};$('guns').append(b);
+          }
+          function draw(){
+            for(const g in GUNS){$(g).textContent=`${GUNS[g][0]} ${busy[g]?'…':ammo[g]}`;$(g).className=g===gun?'on':''}
+            cam.style.transform=`scale(${GUNS[gun][4]})`;
+          }
+          draw();
+
+          function tone(from,to,dur,vol=.6,type='sine'){
+            const o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime;
+            o.type=type;o.frequency.setValueAtTime(from,t);o.frequency.exponentialRampToValueAtTime(to,t+dur);
+            g.gain.setValueAtTime(vol,t);g.gain.exponentialRampToValueAtTime(.001,t+dur);
+            o.connect(g).connect(ac.destination);o.start(t);o.stop(t+dur);
+          }
+          function noise(freq,dur){
+            const n=ac.sampleRate*dur|0,buf=ac.createBuffer(1,n,ac.sampleRate),d=buf.getChannelData(0);
+            for(let i=0;i<n;i++)d[i]=(Math.random()*2-1)*(1-i/n)**3;
+            const s=ac.createBufferSource(),f=ac.createBiquadFilter();
+            s.buffer=buf;f.frequency.value=freq;s.connect(f).connect(ac.destination);s.start();
+          }
+          const say=t=>$('msg').textContent=t;
+          function feed(text){const p=document.createElement('p');p.textContent=text;$('feed').prepend(p);setTimeout(()=>p.remove(),3500)}
+          const show=id=>{for(const s of ['lobby','wait','game'])$(s).hidden=s!==id};
+
+          setInterval(()=>$('net').hidden=Android.online(),1500);
+          $('wset').onclick=()=>Android.wifi();
+          $('start').onclick=()=>Android.begin();
+
           $('lobby').onsubmit=async e=>{
-            e.preventDefault();hosting=e.submitter.id==='host';$('msg').textContent='جاري التحميل…';ac??=new AudioContext();
+            e.preventDefault();hosting=e.submitter.id==='host';say('جاري التحميل…');ac??=new AudioContext();ac.resume();
             try{
               if(!model){
-                cam.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+                cam.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280},height:{ideal:720},frameRate:{ideal:30}}});
                 await cam.play();
                 const files=await FilesetResolver.forVisionTasks('./wasm');
                 model=await PoseLandmarker.createFromOptions(files,{runningMode:'VIDEO',numPoses:3,baseOptions:{modelAssetPath:'./pose.task'}});
                 scan();
               }
-              connect();
-            }catch(err){$('msg').textContent='تعذر التشغيل: اسمح بالكاميرا. '+err.message}
+              me=document.querySelector('[name=color]:checked').value;
+              players=[];say('جاري الاتصال…');
+              if(hosting)Android.host($('name').value,me);else Android.join($('ip').value,$('name').value,me);
+            }catch(err){say('تعذر التشغيل: اسمح بالكاميرا. '+err.message)}
           };
-          
-          function connect(){
-            me=$('color').value;const name=$('name').value;
-            if(hosting)Android.host(name,me);else Android.join($('ip').value,name,me);
+
+          function card(p){
+            const d=document.createElement('div');d.className='p';d.style.setProperty('--c',CSS[p.color]);
+            d.textContent=`${p.name}${p.color===me?' (أنت)':''} ❤${p.hp} ☠${p.kills}`;
+            const bar=document.createElement('i');bar.style.width=p.hp+'%';d.append(bar);return d;
           }
           window.onNet=m=>{
-            if(m.t==='error'){$('lobby').hidden=false;$('msg').textContent=m.msg}
-            if(m.t==='state'){players=m.players;ip=m.ip;$('lobby').hidden=true;hud()}
+            if(m.t==='error'){players=[];show('lobby');$('dead').hidden=true;say(m.msg)}
             if(m.t==='hit')onHit(m);
+            if(m.t!=='state')return;
+            say('');
+            for(const p of m.players)if(p.color!==me&&!players.some(o=>o.color===p.color)){feed(`✓ ${p.name} دخل`);tone(500,900,.3)}
+            for(const o of players)if(!m.players.some(p=>p.color===o.color))feed(`${o.name} خرج`);
+            players=m.players;
+            show(m.on?'game':'wait');
+            $('list').replaceChildren(...players.map(card));
+            $('bars').replaceChildren(...players.map(card));
+            $('info').textContent=hosting?`IP الغرفة: ${m.ip}`:'دخلت الغرفة ✓';
+            $('start').textContent=!hosting?'في انتظار المضيف…':players.length<2?'في انتظار لاعب…':'ابدأ المباراة';
+            $('start').disabled=!hosting||players.length<2;
+            $('dead').hidden=players.find(p=>p.color===me)?.hp!==0;
           };
-          const hud=()=>$('hud').textContent=players.map(p=>`${p.name}: ❤${p.hp} ☠${p.kills}`).join(' | ')+` | ذخيرة ${ammo} | IP ${ip}`;
-          
+
           function dist(p,a,b){
             const dx=b.x-a.x,dy=b.y-a.y,t=Math.max(0,Math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy)/(dx*dx+dy*dy||1)));
             return Math.hypot(p.x-a.x-t*dx,p.y-a.y-t*dy);
@@ -331,63 +428,72 @@ jobs:
           const mix=(a,b,t=.5)=>({x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t});
           function partAt(c,k,sh,hip){
             const s=Math.max(dist(k[11],k[12],k[12]),dist(sh,hip,hip)*.6);
-            const near=(a,b,r)=>(k[a].visibility??1)>.4&&(k[b].visibility??1)>.4&&dist(c,k[a],k[b])<s*r;
-            if(near(0,0,.38))return'head';
-            if(near(15,19,.2)||near(16,20,.2))return'hand';
-            if(near(11,13,.17)||near(13,15,.15)||near(12,14,.17)||near(14,16,.15))return'arm';
+            const near=(a,b,r)=>(k[a].visibility??1)>.3&&(k[b].visibility??1)>.3&&dist(c,k[a],k[b])<s*r;
+            if(near(0,0,.45))return'head';
+            if(near(15,19,.25)||near(16,20,.25))return'hand';
+            if(near(11,13,.2)||near(13,15,.18)||near(12,14,.2)||near(14,16,.18))return'arm';
             const dx=hip.x-sh.x,dy=hip.y-sh.y,L=dx*dx+dy*dy||1;
             const t=((c.x-sh.x)*dx+(c.y-sh.y)*dy)/L,side=Math.abs((c.x-sh.x)*dy-(c.y-sh.y)*dx)/Math.sqrt(L);
-            if(t>-.1&&t<1.05&&side<s*.5)return t<.55?'chest':'belly';
-            if(near(27,31,.22)||near(28,32,.22))return'foot';
-            if(near(23,25,.24)||near(25,27,.2)||near(24,26,.24)||near(26,28,.2))return'leg';
+            if(t>-.15&&t<1.1&&side<s*.6)return t<.55?'chest':'belly';
+            if(near(27,31,.25)||near(28,32,.25))return'foot';
+            if(near(23,25,.28)||near(25,27,.24)||near(24,26,.28)||near(26,28,.24))return'leg';
           }
-          // التعرف على اللاعب من لون صدره
-          function colorAt(p){
-            const d=cx.getImageData(p.x-6,p.y-6,12,12).data,votes={};
+          // نقارن لون الصدر بألوان الخصوم الموجودين فقط، ونختار الأقرب
+          function foeAt(p,width){
+            const r=Math.max(6,width*.18|0),d=cx.getImageData(p.x-r,p.y-r,r*2,r*2).data;
+            const foes=players.filter(f=>f.color!==me&&f.hp>0),votes=foes.map(()=>0);
             for(let i=0;i<d.length;i+=4){
-              const [r,g,b]=d.slice(i,i+3),max=Math.max(r,g,b),df=max-Math.min(r,g,b);
-              if(max<60||df<max*.45)continue;
-              const h=60*(max===r?((g-b)/df+6)%6:max===g?(b-r)/df+2:(r-g)/df+4);
-              for(const c in HUES){const gap=Math.abs(h-HUES[c]);if(Math.min(gap,360-gap)<22)votes[c]=(votes[c]||0)+1}
+              const R=d[i],G=d[i+1],B=d[i+2],max=Math.max(R,G,B),df=max-Math.min(R,G,B);
+              if(max<45||df<max*.25)continue;
+              const h=60*(max===R?((G-B)/df+6)%6:max===G?(B-R)/df+2:(R-G)/df+4);
+              let best=-1,gap=32;
+              foes.forEach((f,j)=>{let x=Math.abs(h-HUE[f.color]);x=Math.min(x,360-x);if(x<gap){gap=x;best=j}});
+              if(best>=0)votes[best]++;
             }
-            return Object.keys(votes).find(c=>votes[c]>50);
+            const top=Math.max(0,...votes);
+            return top>d.length/4*.2?foes[votes.indexOf(top)]:null;
           }
           function scan(){
-            if(cam.videoWidth){
+            if(cam.videoWidth&&!$('game').hidden){
               cv.width=480;cv.height=Math.round(480*cam.videoHeight/cam.videoWidth);
               cx.drawImage(cam,0,0,cv.width,cv.height);
-              target=null;
+              target=null;let hint='';
               for(const pose of model.detectForVideo(cv,performance.now()).landmarks){
                 const k=pose.map(p=>({x:p.x*cv.width,y:p.y*cv.height,visibility:p.visibility}));
                 const sh=mix(k[11],k[12]),hip=mix(k[23],k[24]);
                 const part=partAt({x:cv.width/2,y:cv.height/2},k,sh,hip);
                 if(!part)continue;
-                const color=colorAt(mix(sh,hip,.35));
-                const p=players.find(p=>p.color===color&&color!==me&&p.hp>0);
-                if(p){target={color,part,name:p.name};break}
+                const f=foeAt(mix(sh,hip,.35),dist(k[11],k[12],k[12]));
+                if(f){target={color:f.color,part,name:f.name};break}
+                hint='لون القميص ما تعرفتش عليه، قرّب أو حسّن الإضاءة';
               }
               $('cross').classList.toggle('lock',!!target);
-              $('target').textContent=target?`${target.name}: ${AR[target.part]}`:'';
+              $('target').textContent=target?`${target.name}: ${AR[target.part]}`:hint;
             }
             setTimeout(scan,80);
           }
-          $('fire').onpointerdown=()=>{
-            if(!players.find(p=>p.color===me)?.hp||!ammo||Date.now()-last<420)return;
-            last=Date.now();ammo--;beep(160);
-            if(target)Android.shot(target.color,target.part);
-            if(!ammo){$('fire').textContent='تعمير…';setTimeout(()=>{ammo=10;$('fire').textContent='أطلق';hud()},2000)}
-            hud();
-          };
-          function onHit(m){
-            const line=document.createElement('p');
-            line.textContent=`${m.by} ضرب ${m.to} في ${AR[m.part]}، ضرر ${m.dmg}${m.dead?' (طاح!)':''}`;
-            $('feed').prepend(line);setTimeout(()=>line.remove(),4000);
-            if(m.color===me){navigator.vibrate?.(m.dead?500:150);beep(70);$('flash').style.opacity=.6;setTimeout(()=>$('flash').style.opacity=0,200)}
+          function shoot(){
+            const g=gun,[,mag,delay,reload,,freq,dur]=GUNS[g];
+            if(!players.find(p=>p.color===me)?.hp||busy[g]||Date.now()-last<delay)return;
+            last=Date.now();ammo[g]--;noise(freq,dur);tone(170,40,dur,.8);
+            if(target)Android.shot(target.color,target.part,g);
+            if(!ammo[g]){busy[g]=true;setTimeout(()=>{ammo[g]=mag;busy[g]=false;noise(5000,.08);draw()},reload)}
+            draw();
           }
-          function beep(f){
-            const o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime;
-            o.type='sawtooth';o.frequency.value=f;g.gain.setValueAtTime(.3,t);g.gain.exponentialRampToValueAtTime(.001,t+.15);
-            o.connect(g).connect(ac.destination);o.start();o.stop(t+.15);
+          $('fire').onpointerdown=e=>{
+            e.target.setPointerCapture(e.pointerId);clearInterval(hold);shoot();
+            if(gun==='rifle')hold=setInterval(shoot,180);
+          };
+          $('fire').onpointerup=$('fire').onpointercancel=()=>clearInterval(hold);
+          function onHit(m){
+            feed(`${m.by} ضرب ${m.to} في ${AR[m.part]} −${m.dmg}${m.dead?' (طاح!)':''}`);
+            if(m.color===me){
+              navigator.vibrate?.(m.dead?500:150);tone(220,50,.35,.9,'sawtooth');
+              $('flash').style.opacity=.6;setTimeout(()=>$('flash').style.opacity=0,200);
+            }else if(m.from===me){
+              tone(1600,1500,.09,.5,'square');
+              $('cross').classList.add('hit');setTimeout(()=>$('cross').classList.remove('hit'),200);
+            }
           }
           </script>
           XEOF
