@@ -1,0 +1,407 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/apk.yml']
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v5
+        with: { gradle-version: "8.9" }
+      - name: Create the app
+        run: |
+          mkdir -p app/src/main/java/dz/camgame app/src/main/assets
+          cat > settings.gradle <<'XEOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          XEOF
+          echo "plugins { id 'com.android.application' version '8.7.3' apply false }" > build.gradle
+          cat > app/build.gradle <<'XEOF'
+          plugins { id 'com.android.application' }
+          android {
+            namespace 'dz.camgame'
+            compileSdk 35
+            defaultConfig { applicationId 'dz.camgame.family'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          XEOF
+          cat > app/src/main/AndroidManifest.xml <<'XEOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.CAMERA"/>
+            <uses-permission android:name="android.permission.VIBRATE"/>
+            <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+            <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
+            <application android:label="ميدان العائلة" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+              <activity android:name=".Main" android:exported="true" android:screenOrientation="portrait" android:configChanges="orientation|screenSize|keyboardHidden">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          XEOF
+          cat > app/src/main/java/dz/camgame/Main.java <<'XEOF'
+          package dz.camgame;
+          import android.app.Activity;
+          import android.content.Context;
+          import android.net.wifi.WifiManager;
+          import android.os.Bundle;
+          import android.view.WindowManager;
+          import android.webkit.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+          import java.util.concurrent.*;
+          import org.json.*;
+          
+          public class Main extends Activity {
+            static final int UDP = 47777, TCP = 47778;
+            static final String DMG = "{head:70,chest:35,belly:25,leg:20,arm:15,hand:10,foot:8}";
+            static class Player { String name, color; int hp = 100, kills; long last; PrintWriter out; }
+            WebView web;
+            ServerSocket server;
+            WifiManager.MulticastLock lock;
+            volatile Socket link;
+            volatile boolean alive = true;
+            final Map<Socket, Player> players = new LinkedHashMap<>();
+            final ExecutorService io = Executors.newSingleThreadExecutor();
+            final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
+          
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              lock = ((WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE)).createMulticastLock("game");
+              lock.acquire();
+              web = new WebView(this);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setMediaPlaybackRequiresUserGesture(false);
+              web.addJavascriptInterface(this, "Android");
+              web.setWebViewClient(new WebViewClient() {
+                @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                  String p = r.getUrl().getPath().substring(1);
+                  String type = p.endsWith(".html") ? "text/html" : p.endsWith(".js") ? "text/javascript"
+                      : p.endsWith(".wasm") ? "application/wasm" : "application/octet-stream";
+                  try { return new WebResourceResponse(type, "utf-8", getAssets().open(p)); }
+                  catch (IOException e) { return new WebResourceResponse(type, "utf-8", new ByteArrayInputStream(new byte[0])); }
+                }
+              });
+              web.setWebChromeClient(new WebChromeClient() {
+                @Override public void onPermissionRequest(PermissionRequest r) { r.grant(r.getResources()); }
+              });
+              requestPermissions(new String[]{android.Manifest.permission.CAMERA}, 1);
+              setContentView(web);
+              web.loadUrl("https://app.local/index.html");
+            }
+          
+            void emit(String json) { runOnUiThread(() -> web.evaluateJavascript("onNet(" + json + ")", null)); }
+            void error(String msg) { emit("{\"t\":\"error\",\"msg\":\"" + msg + "\"}"); }
+          
+            @JavascriptInterface public void host(String name, String color) {
+              new Thread(() -> {
+                try {
+                  if (server == null) {
+                    server = new ServerSocket(TCP);
+                    new Thread(this::accept).start();
+                    new Thread(this::beacon).start();
+                  }
+                  connect("127.0.0.1", name, color);
+                } catch (Exception e) { error("تعذر إنشاء الغرفة"); }
+              }).start();
+            }
+          
+            @JavascriptInterface public void join(String ip, String name, String color) {
+              new Thread(() -> {
+                try {
+                  String address = ip.trim();
+                  if (address.isEmpty()) {
+                    try (DatagramSocket d = new DatagramSocket(null)) {
+                      d.setReuseAddress(true);
+                      d.bind(new InetSocketAddress(UDP));
+                      d.setSoTimeout(8000);
+                      DatagramPacket p = new DatagramPacket(new byte[64], 64);
+                      do { p.setLength(64); d.receive(p); }
+                      while (!new String(p.getData(), 0, p.getLength()).equals("CAMGAME"));
+                      address = p.getAddress().getHostAddress();
+                    }
+                  }
+                  connect(address, name, color);
+                } catch (Exception e) { error("ما لقيتش الغرفة، اكتب IP المضيف"); }
+              }).start();
+            }
+          
+            @JavascriptInterface public void shot(String color, String part) {
+              try { send(new JSONObject().put("t", "shot").put("color", color).put("part", part)); }
+              catch (JSONException e) {}
+            }
+          
+            void connect(String address, String name, String color) throws Exception {
+              if (link != null) link.close();
+              Socket s = new Socket();
+              s.connect(new InetSocketAddress(address, TCP), 3000);
+              link = s;
+              send(new JSONObject().put("t", "join").put("name", name).put("color", color));
+              try {
+                BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
+                String line;
+                while ((line = in.readLine()) != null) emit(new JSONObject(line).toString());
+              } catch (Exception e) {}
+              if (link == s && alive) error("انقطع الاتصال، ادخل من جديد");
+            }
+          
+            void send(JSONObject m) {
+              Socket s = link;
+              io.execute(() -> {
+                try { s.getOutputStream().write((m + "\n").getBytes("UTF-8")); } catch (Exception e) {}
+              });
+            }
+          
+            void accept() {
+              while (alive) try { Socket s = server.accept(); new Thread(() -> serve(s)).start(); }
+              catch (Exception e) {}
+            }
+          
+            void beacon() {
+              try (DatagramSocket d = new DatagramSocket()) {
+                d.setBroadcast(true);
+                byte[] msg = "CAMGAME".getBytes();
+                while (alive) {
+                  for (NetworkInterface n : Collections.list(NetworkInterface.getNetworkInterfaces()))
+                    for (InterfaceAddress a : n.getInterfaceAddresses())
+                      if (a.getBroadcast() != null)
+                        try { d.send(new DatagramPacket(msg, msg.length, a.getBroadcast(), UDP)); } catch (IOException e) {}
+                  Thread.sleep(1000);
+                }
+              } catch (Exception e) {}
+            }
+          
+            String ip() {
+              StringBuilder out = new StringBuilder();
+              try {
+                for (NetworkInterface n : Collections.list(NetworkInterface.getNetworkInterfaces()))
+                  for (InetAddress a : Collections.list(n.getInetAddresses()))
+                    if (a instanceof Inet4Address && a.isSiteLocalAddress()) out.append(a.getHostAddress()).append(' ');
+              } catch (Exception e) {}
+              return out.toString().trim();
+            }
+          
+            void serve(Socket s) {
+              Player me = null;
+              try {
+                PrintWriter out = new PrintWriter(new OutputStreamWriter(s.getOutputStream(), "UTF-8"), true);
+                BufferedReader in = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
+                String line;
+                while ((line = in.readLine()) != null) {
+                  JSONObject m = new JSONObject(line);
+                  synchronized (players) {
+                    if (m.getString("t").equals("join") && me == null) {
+                      String color = m.getString("color");
+                      if (players.values().stream().anyMatch(p -> p.color.equals(color))) {
+                        out.println("{\"t\":\"error\",\"msg\":\"اللون محجوز، اختر لون آخر\"}");
+                        continue;
+                      }
+                      me = new Player();
+                      me.name = m.getString("name"); me.color = color; me.out = out;
+                      players.put(s, me);
+                      state();
+                    } else if (m.getString("t").equals("shot") && me != null) {
+                      hit(me, m.getString("color"), m.getString("part"));
+                    }
+                  }
+                }
+              } catch (Exception e) {}
+              synchronized (players) { players.remove(s); try { state(); } catch (Exception e) {} }
+            }
+          
+            void hit(Player me, String color, String part) throws JSONException {
+              long now = System.currentTimeMillis();
+              if (me.hp <= 0 || now - me.last < 400) return;
+              me.last = now;
+              for (Player v : players.values()) {
+                if (v == me || v.hp <= 0 || !v.color.equals(color)) continue;
+                int dmg = Math.min(new JSONObject(DMG).optInt(part), v.hp);
+                v.hp -= dmg;
+                if (v.hp == 0) {
+                  me.kills++;
+                  timer.schedule(() -> {
+                    synchronized (players) { v.hp = 100; try { state(); } catch (JSONException e) {} }
+                  }, 5, TimeUnit.SECONDS);
+                }
+                all(new JSONObject().put("t", "hit").put("by", me.name).put("to", v.name).put("color", v.color)
+                    .put("part", part).put("dmg", dmg).put("dead", v.hp == 0));
+                state();
+              }
+            }
+          
+            void state() throws JSONException {
+              JSONArray list = new JSONArray();
+              for (Player p : players.values())
+                list.put(new JSONObject().put("name", p.name).put("color", p.color).put("hp", p.hp).put("kills", p.kills));
+              all(new JSONObject().put("t", "state").put("players", list).put("ip", ip()));
+            }
+          
+            void all(JSONObject m) {
+              String line = m.toString();
+              for (Player p : players.values()) { PrintWriter out = p.out; io.execute(() -> out.println(line)); }
+            }
+          
+            @Override protected void onDestroy() {
+              alive = false;
+              try { if (server != null) server.close(); if (link != null) link.close(); } catch (IOException e) {}
+              lock.release();
+              super.onDestroy();
+            }
+          }
+          XEOF
+          cat > app/src/main/assets/index.html <<'XEOF'
+          <!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+          <title>ميدان الكاميرا</title>
+          <style>
+          *{box-sizing:border-box;margin:0}[hidden]{display:none!important}
+          body{font-family:system-ui,sans-serif;background:#14231f;color:#f2f5ee;overflow:hidden;user-select:none;-webkit-user-select:none;touch-action:manipulation;text-shadow:0 1px 3px #000}
+          video,#lobby,#flash{position:fixed;inset:0;width:100%;height:100%}
+          video{object-fit:cover}
+          #lobby{z-index:2;background:#14231f;display:flex;flex-direction:column;justify-content:center;gap:14px;padding:24px}
+          input,select,button{font:inherit;font-size:18px;padding:14px;border-radius:10px;border:2px solid #4b6b5f;background:#1e332d;color:inherit}
+          button{background:#ffb000;color:#14231f;font-weight:800;border:0;text-shadow:none}
+          #cross{position:fixed;top:50%;left:50%;width:44px;height:44px;margin:-22px;border:2px solid;border-radius:50%}
+          #cross::after{content:"";position:absolute;inset:18px;background:currentColor;border-radius:50%}
+          #cross.lock{color:#ffb000;transform:scale(1.3)}
+          #target,#feed,#hud{position:fixed;left:0;right:0;text-align:center;font-weight:700}
+          #target{top:calc(50% + 36px)}#feed{top:22%}
+          #hud{top:env(safe-area-inset-top);padding:10px}
+          #fire{position:fixed;bottom:calc(24px + env(safe-area-inset-bottom));left:calc(50% - 55px);width:110px;height:110px;border-radius:50%;background:#e5412d;color:#fff}
+          #flash{background:red;opacity:0;pointer-events:none;transition:opacity .3s}
+          </style>
+          <video id="cam" playsinline muted></video>
+          <div id="cross"></div><div id="target"></div><div id="hud"></div><div id="feed"></div>
+          <button id="fire">أطلق</button><div id="flash"></div>
+          <form id="lobby">
+          <h1>ميدان الكاميرا</h1>
+          <p>البس تيشيرت بلون واحد واضح واختر نفس اللون.</p>
+          <input id="name" placeholder="اسمك" required maxlength="16">
+          <input id="ip" placeholder="IP المضيف (خليه فارغ)">
+          <select id="color"><option value="red">أحمر</option><option value="yellow">أصفر</option><option value="green">أخضر</option><option value="blue">أزرق</option><option value="cyan">سماوي</option><option value="pink">وردي</option></select>
+          <button id="host">أنشئ الغرفة</button><button id="join">ادخل غرفة</button><p id="msg"></p>
+          </form>
+          <script type="module">
+          import {PoseLandmarker,FilesetResolver} from './vision.js';
+          const $=id=>document.getElementById(id),cam=$('cam');
+          const AR={head:'الرأس',chest:'الصدر',belly:'البطن',arm:'الذراع',hand:'اليد',leg:'الرجل',foot:'القدم'};
+          const HUES={red:0,yellow:52,green:125,cyan:185,blue:230,pink:320};
+          const cv=document.createElement('canvas'),cx=cv.getContext('2d',{willReadFrequently:true});
+          let hosting,ip="",model,me,ac,players=[],target=null,ammo=10,last=0;
+          
+          $('lobby').onsubmit=async e=>{
+            e.preventDefault();hosting=e.submitter.id==='host';$('msg').textContent='جاري التحميل…';ac??=new AudioContext();
+            try{
+              if(!model){
+                cam.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+                await cam.play();
+                const files=await FilesetResolver.forVisionTasks('./wasm');
+                model=await PoseLandmarker.createFromOptions(files,{runningMode:'VIDEO',numPoses:3,baseOptions:{modelAssetPath:'./pose.task'}});
+                scan();
+              }
+              connect();
+            }catch(err){$('msg').textContent='تعذر التشغيل: اسمح بالكاميرا. '+err.message}
+          };
+          
+          function connect(){
+            me=$('color').value;const name=$('name').value;
+            if(hosting)Android.host(name,me);else Android.join($('ip').value,name,me);
+          }
+          window.onNet=m=>{
+            if(m.t==='error'){$('lobby').hidden=false;$('msg').textContent=m.msg}
+            if(m.t==='state'){players=m.players;ip=m.ip;$('lobby').hidden=true;hud()}
+            if(m.t==='hit')onHit(m);
+          };
+          const hud=()=>$('hud').textContent=players.map(p=>`${p.name}: ❤${p.hp} ☠${p.kills}`).join(' | ')+` | ذخيرة ${ammo} | IP ${ip}`;
+          
+          function dist(p,a,b){
+            const dx=b.x-a.x,dy=b.y-a.y,t=Math.max(0,Math.min(1,((p.x-a.x)*dx+(p.y-a.y)*dy)/(dx*dx+dy*dy||1)));
+            return Math.hypot(p.x-a.x-t*dx,p.y-a.y-t*dy);
+          }
+          const mix=(a,b,t=.5)=>({x:a.x+(b.x-a.x)*t,y:a.y+(b.y-a.y)*t});
+          function partAt(c,k,sh,hip){
+            const s=Math.max(dist(k[11],k[12],k[12]),dist(sh,hip,hip)*.6);
+            const near=(a,b,r)=>(k[a].visibility??1)>.4&&(k[b].visibility??1)>.4&&dist(c,k[a],k[b])<s*r;
+            if(near(0,0,.38))return'head';
+            if(near(15,19,.2)||near(16,20,.2))return'hand';
+            if(near(11,13,.17)||near(13,15,.15)||near(12,14,.17)||near(14,16,.15))return'arm';
+            const dx=hip.x-sh.x,dy=hip.y-sh.y,L=dx*dx+dy*dy||1;
+            const t=((c.x-sh.x)*dx+(c.y-sh.y)*dy)/L,side=Math.abs((c.x-sh.x)*dy-(c.y-sh.y)*dx)/Math.sqrt(L);
+            if(t>-.1&&t<1.05&&side<s*.5)return t<.55?'chest':'belly';
+            if(near(27,31,.22)||near(28,32,.22))return'foot';
+            if(near(23,25,.24)||near(25,27,.2)||near(24,26,.24)||near(26,28,.2))return'leg';
+          }
+          // التعرف على اللاعب من لون صدره
+          function colorAt(p){
+            const d=cx.getImageData(p.x-6,p.y-6,12,12).data,votes={};
+            for(let i=0;i<d.length;i+=4){
+              const [r,g,b]=d.slice(i,i+3),max=Math.max(r,g,b),df=max-Math.min(r,g,b);
+              if(max<60||df<max*.45)continue;
+              const h=60*(max===r?((g-b)/df+6)%6:max===g?(b-r)/df+2:(r-g)/df+4);
+              for(const c in HUES){const gap=Math.abs(h-HUES[c]);if(Math.min(gap,360-gap)<22)votes[c]=(votes[c]||0)+1}
+            }
+            return Object.keys(votes).find(c=>votes[c]>50);
+          }
+          function scan(){
+            if(cam.videoWidth){
+              cv.width=480;cv.height=Math.round(480*cam.videoHeight/cam.videoWidth);
+              cx.drawImage(cam,0,0,cv.width,cv.height);
+              target=null;
+              for(const pose of model.detectForVideo(cv,performance.now()).landmarks){
+                const k=pose.map(p=>({x:p.x*cv.width,y:p.y*cv.height,visibility:p.visibility}));
+                const sh=mix(k[11],k[12]),hip=mix(k[23],k[24]);
+                const part=partAt({x:cv.width/2,y:cv.height/2},k,sh,hip);
+                if(!part)continue;
+                const color=colorAt(mix(sh,hip,.35));
+                const p=players.find(p=>p.color===color&&color!==me&&p.hp>0);
+                if(p){target={color,part,name:p.name};break}
+              }
+              $('cross').classList.toggle('lock',!!target);
+              $('target').textContent=target?`${target.name}: ${AR[target.part]}`:'';
+            }
+            setTimeout(scan,80);
+          }
+          $('fire').onpointerdown=()=>{
+            if(!players.find(p=>p.color===me)?.hp||!ammo||Date.now()-last<420)return;
+            last=Date.now();ammo--;beep(160);
+            if(target)Android.shot(target.color,target.part);
+            if(!ammo){$('fire').textContent='تعمير…';setTimeout(()=>{ammo=10;$('fire').textContent='أطلق';hud()},2000)}
+            hud();
+          };
+          function onHit(m){
+            const line=document.createElement('p');
+            line.textContent=`${m.by} ضرب ${m.to} في ${AR[m.part]}، ضرر ${m.dmg}${m.dead?' (طاح!)':''}`;
+            $('feed').prepend(line);setTimeout(()=>line.remove(),4000);
+            if(m.color===me){navigator.vibrate?.(m.dead?500:150);beep(70);$('flash').style.opacity=.6;setTimeout(()=>$('flash').style.opacity=0,200)}
+          }
+          function beep(f){
+            const o=ac.createOscillator(),g=ac.createGain(),t=ac.currentTime;
+            o.type='sawtooth';o.frequency.value=f;g.gain.setValueAtTime(.3,t);g.gain.exponentialRampToValueAtTime(.001,t+.15);
+            o.connect(g).connect(ac.destination);o.start();o.stop(t+.15);
+          }
+          </script>
+          XEOF
+          cd app/src/main/assets
+          npm pack @mediapipe/tasks-vision@0.10.14
+          tar xzf *.tgz
+          cp package/vision_bundle.mjs vision.js
+          cp -r package/wasm wasm
+          rm -rf package *.tgz
+          curl -fsSLo pose.task https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task
+      - run: gradle assembleDebug
+      - name: Publish to Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk game.apk
+          gh release create "family-$GITHUB_RUN_NUMBER" game.apk --repo "$GITHUB_REPOSITORY" --title "Family $GITHUB_RUN_NUMBER"
